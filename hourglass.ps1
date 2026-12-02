@@ -395,9 +395,9 @@ $form.Add_Paint({
         $g.FillPolygon($wb, $tail)
         $g.DrawLine($pinkP, $tail[0], $tail[2]); $g.DrawLine($pinkP, $tail[1], $tail[2])
         $g.DrawLine((New-Object System.Drawing.Pen (Argb 255 255 255 255), 4), 72, 47, 88, 47)
-        $heart = New-Object System.Drawing.SolidBrush (Argb 255 250 140 175)
-        Fill-Heart $g $heart 14 12 4
-        Fill-Heart $g $heart 146 40 4
+        $starB = New-Object System.Drawing.SolidBrush (Argb 255 255 214 90)
+        Fill-Star $g $starB 14 12 5
+        Fill-Star $g $starB 146 40 5
         $g.DrawString($bubble[4], $(if ($bubble[4].Length -gt 44) { $fontBubSm } else { $fontBub }), $ink2, (New-Object System.Drawing.RectangleF(12, 8, 136, 38)), $sfC)
     }
 })
