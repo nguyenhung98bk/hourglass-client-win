@@ -1,12 +1,26 @@
 ﻿# Đồng hồ cát 08:30 -> 17:30, luôn nằm trên cùng các cửa sổ khác.
 # Kéo thả để di chuyển, chuột phải để thoát. Rê chuột vào để xem phần trăm.
 # Chạy thử nhanh cả ngày trong ~1 phút:  powershell -File hourglass.ps1 -Demo
-param([switch]$Demo, [string]$Url = '', [string]$Token = '')
+# Lần đầu mở sẽ hỏi tài khoản + mật khẩu rồi GHI NHỚ (mã hoá DPAPI, %LOCALAPPDATA%\hourglass\credentials.json); các lần sau tự đăng nhập.
+# Server xác nhận đúng -> nhận tin từ server; sai / bỏ qua / không nối được server -> chạy lời nhắn mặc định tại máy.
+# Chuột phải: đăng nhập lại (đổi tài khoản) / đăng xuất (xoá tài khoản đã nhớ).
+#   -Url http://server:8787/events   đổi địa chỉ server     -User TÊN   ép hỏi mật khẩu, điền sẵn tên     -NoLogin   bỏ qua đăng nhập
+param([switch]$Demo, [string]$Url = '', [string]$User = '', [switch]$NoLogin)
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
-# Push thông báo qua SSE: sửa địa chỉ + token ngay dưới đây (để trống '' = tắt), hoặc chạy với -Url / -Token
-$SseUrl = 'http://16.178.57.233:8787/events'   # <-- ĐỔI thành địa chỉ server thật (vd http://192.168.1.10:8787/events)
-$SseToken = 'hungnv123'                         # <-- ĐỔI thành token thật
+# Đưa cửa sổ lên trên cùng MÀ KHÔNG kích hoạt nó (bật/tắt TopMost sẽ cướp focus mỗi lần -> hộp chat mất focus khi đang gõ)
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class HgWin {
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    public static void KeepTop(IntPtr h) { SetWindowPos(h, (IntPtr)(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); }  // NOSIZE|NOMOVE|NOACTIVATE
+}
+'@
+
+# Địa chỉ server (kết thúc bằng /events). Để trống '' = không dùng server, luôn chạy lời nhắn mặc định. Hoặc chạy với -Url
+$SseUrl = 'http://16.178.57.233:8787/events'
+$LoginTries = 3   # nhập sai mật khẩu tối đa 3 lần rồi chạy chế độ mặc định
 # Server nối được -> server tự gửi lời nhắn theo giờ; không nối được -> máy dùng lời nhắn mặc định bên dưới.
 # Đặt $false nếu muốn lời nhắn mặc định luôn chạy, kể cả khi server đang nối.
 $SchedFromServer = $true
@@ -15,7 +29,6 @@ $SseRetries = 3
 $SseRetryGapSec = 5
 $SseRetryMin = 30
 if ($Url) { $SseUrl = $Url }
-if ($Token) { $SseToken = $Token }
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $StartT = [TimeSpan]::new(8, 30, 0)
@@ -53,6 +66,7 @@ foreach ($cand in 'Nunito', 'Quicksand') { if ($installed -contains $cand) { $ff
 $fontTime = New-Object System.Drawing.Font($ff, 11, [System.Drawing.FontStyle]::Bold)
 $fontSmall = New-Object System.Drawing.Font($ff, 8, [System.Drawing.FontStyle]::Bold)
 $fontBub = New-Object System.Drawing.Font($ff, 9, [System.Drawing.FontStyle]::Bold)
+$fontBubSm = New-Object System.Drawing.Font($ff, 7.5, [System.Drawing.FontStyle]::Bold)
 $sfC = New-Object System.Drawing.StringFormat
 $sfC.Alignment = 'Center'; $sfC.LineAlignment = 'Center'
 
@@ -384,42 +398,259 @@ $form.Add_Paint({
         $heart = New-Object System.Drawing.SolidBrush (Argb 255 250 140 175)
         Fill-Heart $g $heart 14 12 4
         Fill-Heart $g $heart 146 40 4
-        $g.DrawString($bubble[4], $fontBub, $ink2, (New-Object System.Drawing.RectangleF(12, 8, 136, 38)), $sfC)
+        $g.DrawString($bubble[4], $(if ($bubble[4].Length -gt 44) { $fontBubSm } else { $fontBub }), $ink2, (New-Object System.Drawing.RectangleF(12, 8, 136, 38)), $sfC)
     }
 })
 
-# kéo thả
+# bấm nhả không di chuyển = mở/đóng hộp chat; bấm rồi kéo quá 4px = kéo cửa sổ
 $script:drag = $null
-$form.Add_MouseDown({ param($s, $e) if ($e.Button -eq 'Left') { $script:drag = $e.Location } })
+$script:moved = $false
+$form.Add_MouseDown({ param($s, $e) if ($e.Button -eq 'Left') { $script:drag = $e.Location; $script:moved = $false } })
 $form.Add_MouseMove({ param($s, $e)
     if ($script:drag) {
-        $form.Location = New-Object System.Drawing.Point(($form.Left + $e.X - $script:drag.X), ($form.Top + $e.Y - $script:drag.Y))
+        if (([Math]::Abs($e.X - $script:drag.X) + [Math]::Abs($e.Y - $script:drag.Y)) -gt 4) { $script:moved = $true }
+        if ($script:moved) {
+            $form.Location = New-Object System.Drawing.Point(($form.Left + $e.X - $script:drag.X), ($form.Top + $e.Y - $script:drag.Y))
+        }
     } })
-$form.Add_MouseUp({ $script:drag = $null })
+$form.Add_MouseUp({ param($s, $e)
+    if ($e.Button -eq 'Left' -and $script:drag -and -not $script:moved) { Toggle-Chat }
+    $script:drag = $null })
 $form.Add_MouseEnter({ $script:hover = $true })
 $form.Add_MouseLeave({ $script:hover = $false })
 
-# ---- SSE: luồng nền giữ kết nối, tin về xếp vào hàng đợi, timer lấy ra hiện bong bóng ----
+# ---- đăng nhập + SSE: luồng nền giữ kết nối, tin về xếp vào hàng đợi, timer lấy ra hiện bong bóng ----
 $script:cur = $null
 $inbox = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
-$sse = [hashtable]::Synchronized(@{ Stop = $false; Status = 'tắt' })
-if ($SseUrl) {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $sse.Status = 'đang nối...'
+$loginUrl = ($SseUrl.TrimEnd('/') -replace '/events$', '') + '/login'
+$credFile = Join-Path $env:LOCALAPPDATA 'hourglass\credentials.json'
+
+function New-SseState($status) { [hashtable]::Synchronized(@{ Stop = $false; Status = $status; Token = $null; Bad = $false }) }
+$sse = New-SseState 'tắt'
+
+# Hàm đăng nhập dùng chung cho luồng chính và luồng nền (runspace riêng nên nạp từ chuỗi).
+# Trả về @{ Result = 'ok' | 'bad' (sai tài khoản/mật khẩu) | 'locked' (bị khoá tạm) | 'net' (không nối được); Token }
+$LoginCode = @'
+function Try-Login($loginUrl, $user, $pass) {
+    try {
+        $req = [Net.HttpWebRequest]::Create($loginUrl)
+        $req.Method = 'POST'; $req.ContentType = 'application/json; charset=utf-8'; $req.Timeout = 10000
+        $json = (New-Object PSObject -Property @{ user = $user; password = $pass }) | ConvertTo-Json -Compress
+        $body = [Text.Encoding]::UTF8.GetBytes($json)
+        $req.ContentLength = $body.Length
+        $rs = $req.GetRequestStream(); $rs.Write($body, 0, $body.Length); $rs.Close()
+        $resp = $req.GetResponse()
+        $sr = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
+        $o = $sr.ReadToEnd() | ConvertFrom-Json
+        $sr.Close(); $resp.Close()
+        if ($o.token) { return @{ Result = 'ok'; Token = [string]$o.token } }
+        return @{ Result = 'net'; Token = $null }
+    } catch {
+        $ex = $_.Exception; if ($ex.InnerException) { $ex = $ex.InnerException }
+        if ($ex.Response) {
+            $code = [int]$ex.Response.StatusCode
+            if ($code -eq 401) { return @{ Result = 'bad'; Token = $null } }
+            if ($code -eq 429) { return @{ Result = 'locked'; Token = $null } }
+        }
+        return @{ Result = 'net'; Token = $null }
+    }
+}
+'@
+. ([scriptblock]::Create($LoginCode))
+
+# Ghi nhớ đăng nhập: mật khẩu được mã hoá bằng DPAPI của Windows (chỉ đúng tài khoản Windows này, trên đúng máy này mới giải mã được)
+function Get-SavedCred {
+    try {
+        $o = Get-Content -LiteralPath $credFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+        if ($o.url -ne $SseUrl) { return $null }   # chỉ tự đăng nhập đúng server đã lưu, không gửi mật khẩu sang server khác
+        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR((ConvertTo-SecureString $o.password))
+        try { $plain = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+        return ,@([string]$o.user, $plain)
+    } catch { return $null }
+}
+function Save-Cred($user, $pass) {
+    try {
+        $null = New-Item -ItemType Directory -Force -Path (Split-Path $credFile)
+        $enc = ConvertFrom-SecureString (ConvertTo-SecureString $pass -AsPlainText -Force)
+        (New-Object PSObject -Property @{ url = $SseUrl; user = $user; password = $enc }) | ConvertTo-Json | Set-Content -LiteralPath $credFile -Encoding UTF8
+    } catch { }
+}
+function Remove-Cred { try { Remove-Item -LiteralPath $credFile -Force -ErrorAction Stop } catch { } }
+
+# Hộp thoại tài khoản + mật khẩu -> @(user, pass) hoặc $null nếu bấm Bỏ qua
+function Show-Login($prefill, $err) {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'Đăng nhập đồng hồ cát'
+    $dlg.FormBorderStyle = 'FixedDialog'; $dlg.StartPosition = 'CenterScreen'
+    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false; $dlg.TopMost = $true
+    $dlg.ClientSize = New-Object System.Drawing.Size(330, 178)
+    $dlg.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $l1 = New-Object System.Windows.Forms.Label; $l1.Text = 'Tài khoản'; $l1.AutoSize = $true; $l1.Location = New-Object System.Drawing.Point(16, 22)
+    $l2 = New-Object System.Windows.Forms.Label; $l2.Text = 'Mật khẩu'; $l2.AutoSize = $true; $l2.Location = New-Object System.Drawing.Point(16, 58)
+    $tbUser = New-Object System.Windows.Forms.TextBox; $tbUser.Location = New-Object System.Drawing.Point(100, 18); $tbUser.Width = 215; $tbUser.Text = $prefill
+    $tbPass = New-Object System.Windows.Forms.TextBox; $tbPass.Location = New-Object System.Drawing.Point(100, 54); $tbPass.Width = 215; $tbPass.UseSystemPasswordChar = $true
+    $lbErr = New-Object System.Windows.Forms.Label; $lbErr.Text = $err; $lbErr.ForeColor = [System.Drawing.Color]::Firebrick
+    $lbErr.Location = New-Object System.Drawing.Point(16, 90); $lbErr.Size = New-Object System.Drawing.Size(300, 32)
+    $ok = New-Object System.Windows.Forms.Button; $ok.Text = 'Đăng nhập'; $ok.Size = New-Object System.Drawing.Size(90, 30)
+    $ok.Location = New-Object System.Drawing.Point(124, 132); $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $cancel = New-Object System.Windows.Forms.Button; $cancel.Text = 'Bỏ qua'; $cancel.Size = New-Object System.Drawing.Size(90, 30)
+    $cancel.Location = New-Object System.Drawing.Point(224, 132); $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.AddRange(@($l1, $l2, $tbUser, $tbPass, $lbErr, $ok, $cancel))
+    $dlg.AcceptButton = $ok; $dlg.CancelButton = $cancel
+    $dlg.Add_Shown({ $dlg.Activate(); if ($tbUser.Text) { $tbPass.Focus() } else { $tbUser.Focus() } }.GetNewClosure())
+    $r = $dlg.ShowDialog()
+    $user = $tbUser.Text.Trim(); $pass = $tbPass.Text
+    $dlg.Dispose()
+    if ($r -eq [System.Windows.Forms.DialogResult]::OK) { return ,@($user, $pass) }
+    return $null
+}
+
+# ---- chat với admin: hộp nhỏ phía trên đầu đồng hồ cát; gửi POST /chat bằng phiên đăng nhập ----
+$chatUrl = ($SseUrl.TrimEnd('/') -replace '/events$', '') + '/chat'
+$script:chat = $null
+$script:chatJob = $null
+$script:chatResetAt = 0
+
+function Set-ChatStatus($text, $kind) {
+    $c = $script:chat
+    $c.Status.Text = $text
+    $c.Status.ForeColor = switch ($kind) { 'err' { [System.Drawing.Color]::Firebrick } 'ok' { [System.Drawing.Color]::SeaGreen } default { [System.Drawing.Color]::FromArgb(160, 106, 130) } }
+    $script:chatResetAt = if ($kind -eq 'err') { $sw.Elapsed.TotalSeconds + 4 } elseif ($kind -eq 'ok') { $sw.Elapsed.TotalSeconds + 2.5 } else { 0 }
+}
+
+function Update-ChatPos {
+    $c = $script:chat
+    $x = $form.Left + [int](($form.Width - 250) / 2)
+    $off = if (Get-Bubble) { 4 } else { 56 }   # đang có bong bóng thì né lên trên
+    $y = [Math]::Max($wa.Top, $form.Top + $off - 76)
+    if ($c.Form.Left -ne $x -or $c.Form.Top -ne $y) { $c.Form.Location = New-Object System.Drawing.Point($x, $y) }
+}
+
+function New-ChatForm {
+    $pink = [System.Drawing.Color]::FromArgb(245, 150, 175)
+    $f = New-Object System.Windows.Forms.Form
+    $f.FormBorderStyle = 'None'; $f.ShowInTaskbar = $false; $f.TopMost = $true; $f.StartPosition = 'Manual'
+    $f.Size = New-Object System.Drawing.Size(250, 76); $f.BackColor = $pink; $f.KeyPreview = $true
+    $f.Font = New-Object System.Drawing.Font($ff, 9)
+    $f.Region = New-Object System.Drawing.Region (New-RoundRect 0 0 250 76 16)
+    $panel = New-Object System.Windows.Forms.Panel
+    $panel.Location = New-Object System.Drawing.Point(2, 2); $panel.Size = New-Object System.Drawing.Size(246, 72); $panel.BackColor = [System.Drawing.Color]::White
+    $panel.Region = New-Object System.Drawing.Region (New-RoundRect 0 0 246 72 14)
+    $tb = New-Object System.Windows.Forms.TextBox
+    $tb.Location = New-Object System.Drawing.Point(10, 12); $tb.Size = New-Object System.Drawing.Size(166, 24); $tb.MaxLength = 200
+    $btn = New-Object System.Windows.Forms.Button
+    $btn.Text = 'Gửi'; $btn.Location = New-Object System.Drawing.Point(182, 10); $btn.Size = New-Object System.Drawing.Size(54, 27)
+    $btn.FlatStyle = 'Flat'; $btn.FlatAppearance.BorderSize = 0; $btn.BackColor = $pink; $btn.ForeColor = [System.Drawing.Color]::White
+    $btn.Font = New-Object System.Drawing.Font($ff, 9, [System.Drawing.FontStyle]::Bold)
+    $st = New-Object System.Windows.Forms.Label
+    $st.AutoSize = $false; $st.Location = New-Object System.Drawing.Point(10, 44); $st.Size = New-Object System.Drawing.Size(228, 22)
+    $st.Font = New-Object System.Drawing.Font($ff, 8.5)
+    $panel.Controls.AddRange(@($tb, $btn, $st))
+    $f.Controls.Add($panel)
+    $f.AcceptButton = $btn
+    $btn.Add_Click({ Send-Chat })
+    $f.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Escape') { $script:chat.Form.Hide() } })
+    $script:chat = @{ Form = $f; Entry = $tb; Btn = $btn; Status = $st }
+}
+
+function Show-Chat {
+    if (-not $script:sse.Token) { if ($script:chat) { $script:chat.Form.Hide() }; return }   # chưa đăng nhập thì không cho chat
+    if (-not $script:chat) { New-ChatForm }
+    $c = $script:chat
+    Update-ChatPos
+    $c.Form.Show(); $c.Form.Activate(); $c.Entry.Focus()
+    if ($script:sse.Token) { Set-ChatStatus 'Enter để gửi · Esc để đóng' '' }
+    else { Set-ChatStatus 'Chưa đăng nhập: chuột phải -> Đăng nhập lại' 'err' }
+}
+
+function Toggle-Chat {
+    if ($script:chat -and $script:chat.Form.Visible) { $script:chat.Form.Hide() } else { Show-Chat }
+}
+
+function Send-Chat {
+    $c = $script:chat
+    $text = $c.Entry.Text.Trim()
+    if (-not $text -or $script:chatJob) { return }
+    $tok = $script:sse.Token
+    if (-not $tok) { Set-ChatStatus 'Chưa đăng nhập: chuột phải -> Đăng nhập lại' 'err'; return }
+    Set-ChatStatus 'Đang gửi...' ''
+    $c.Btn.Enabled = $false
     $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
     $ps = [powershell]::Create(); $ps.Runspace = $rs
     $null = $ps.AddScript({
-        param($url, $token, $q, $st, $retries, $gap, $everyMin)
+        param($url, $tok, $text)
+        try {
+            $req = [Net.HttpWebRequest]::Create($url)
+            $req.Method = 'POST'; $req.ContentType = 'application/json; charset=utf-8'; $req.Timeout = 10000
+            $req.Headers.Add('Authorization', "Bearer $tok")
+            $body = [Text.Encoding]::UTF8.GetBytes(((New-Object PSObject -Property @{ text = $text }) | ConvertTo-Json -Compress))
+            $req.ContentLength = $body.Length
+            $s = $req.GetRequestStream(); $s.Write($body, 0, $body.Length); $s.Close()
+            $r = $req.GetResponse(); $r.Close()
+            'ok'
+        } catch {
+            $ex = $_.Exception; if ($ex.InnerException) { $ex = $ex.InnerException }
+            if ($ex.Response) { 'err:' + [int]$ex.Response.StatusCode } else { 'err:net' }
+        }
+    }).AddArgument($chatUrl).AddArgument($tok).AddArgument($text)
+    $script:chatJob = @{ PS = $ps; RS = $rs; Handle = $ps.BeginInvoke(); Text = $text }
+}
+
+# gọi từ timer: thu kết quả gửi chat, xoá trạng thái cũ, chạy theo khi kéo đồng hồ
+function Update-Chat {
+    $job = $script:chatJob
+    if ($job -and $job.Handle.IsCompleted) {
+        $script:chatJob = $null
+        $res = 'err:net'
+        try { $out = $job.PS.EndInvoke($job.Handle); if ($out.Count -gt 0) { $res = [string]$out[0] } } catch { }
+        $job.PS.Dispose(); $job.RS.Close()
+        $c = $script:chat
+        $c.Btn.Enabled = $true
+        if ($res -eq 'ok') {
+            if ($c.Entry.Text.Trim() -eq $job.Text) { $c.Entry.Text = '' }
+            Set-ChatStatus 'Đã gửi ✓' 'ok'
+        } else {
+            $msg = switch ($res) { 'err:401' { 'Phiên hết hạn, thử lại sau vài giây' } 'err:429' { 'Gửi nhanh quá, đợi một chút' } 'err:net' { 'Không nối được server' } default { 'Không gửi được (' + $res.Substring(4) + ')' } }
+            Set-ChatStatus $msg 'err'
+        }
+        $c.Entry.Focus()
+    }
+    $c = $script:chat
+    if ($c -and $c.Form.Visible -and -not $script:sse.Token) { $c.Form.Hide() }   # đăng xuất / mất phiên -> đóng hộp chat
+    if ($c -and $c.Form.Visible) {
+        Update-ChatPos
+        if ($script:chatResetAt -gt 0 -and $sw.Elapsed.TotalSeconds -ge $script:chatResetAt) {
+            Set-ChatStatus $(if ($script:sse.Token) { 'Enter để gửi · Esc để đóng' } else { 'Chưa đăng nhập: chuột phải -> Đăng nhập lại' }) ''
+        }
+    }
+}
+
+function Start-Sse($user, $pass, $token) {
+    $script:sse = New-SseState 'đang nối...'
+    $st = $script:sse
+    $st.Token = $token
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
+    $ps = [powershell]::Create(); $ps.Runspace = $rs
+    $null = $ps.AddScript({
+        param($url, $loginUrl, $user, $pass, $token, $q, $st, $retries, $gap, $everyMin, $loginCode)
+        . ([scriptblock]::Create($loginCode))
         $fails = 0
         while (-not $st.Stop) {
             $connected = $false
             try {
+                if (-not $token) {   # chưa có / hết hạn phiên -> đăng nhập lại bằng mật khẩu đang giữ trong bộ nhớ
+                    $lr = Try-Login $loginUrl $user $pass
+                    if ($lr.Result -eq 'bad') { $st.Status = 'sai tài khoản hoặc mật khẩu -> chế độ mặc định'; $st.Bad = $true; return }
+                    if ($lr.Result -ne 'ok') { throw 'dang nhap that bai' }
+                    $token = $lr.Token; $st.Token = $token
+                }
                 $req = [Net.HttpWebRequest]::Create($url)
                 $req.Accept = 'text/event-stream'
                 $req.AllowReadStreamBuffering = $false
                 $req.Timeout = 15000
                 $req.ReadWriteTimeout = 60000   # server nên gửi ': ping' mỗi ~15-25s
-                if ($token) { $req.Headers.Add('Authorization', "Bearer $token") }
+                $req.Headers.Add('Authorization', "Bearer $token")
                 $resp = $req.GetResponse()
                 $sr = New-Object IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
                 $connected = $true
@@ -432,7 +663,10 @@ if ($SseUrl) {
                     elseif ($line.StartsWith('data:')) { $buf.Add($line.Substring(5).TrimStart()) }
                 }
                 $sr.Close(); $resp.Close()
-            } catch { }
+            } catch {
+                $ex = $_.Exception; if ($ex.InnerException) { $ex = $ex.InnerException }
+                if ($ex.Response -and [int]$ex.Response.StatusCode -eq 401) { $token = $null; $st.Token = $null }   # phiên hết hạn / server restart
+            }
             if ($st.Stop) { break }
             # đã từng nối được rồi bị rớt -> bắt đầu vòng thử lại mới; chưa nối được -> tính 1 lần lỗi
             if ($connected) { $fails = 0 } else { $fails++ }
@@ -446,15 +680,57 @@ if ($SseUrl) {
             }
             for ($i = 0; $i -lt $wait -and -not $st.Stop; $i++) { Start-Sleep -Seconds 1 }
         }
-    }).AddArgument($SseUrl).AddArgument($SseToken).AddArgument($inbox).AddArgument($sse).AddArgument($SseRetries).AddArgument($SseRetryGapSec).AddArgument($SseRetryMin)
+    }).AddArgument($SseUrl).AddArgument($loginUrl).AddArgument($user).AddArgument($pass).AddArgument($token).AddArgument($inbox).AddArgument($st).AddArgument($SseRetries).AddArgument($SseRetryGapSec).AddArgument($SseRetryMin).AddArgument($LoginCode)
     $null = $ps.BeginInvoke()
 }
+
+# Có tài khoản đã ghi nhớ -> tự đăng nhập, không hỏi. Chưa có / sai -> hộp thoại (tối đa $LoginTries lần) rồi ghi nhớ.
+# Server xác nhận -> nối SSE; không thì chạy lời nhắn mặc định.
+function Invoke-LoginFlow($auto) {
+    $script:sse.Stop = $true
+    $script:cur = $null
+    if (-not $SseUrl) { $script:sse = New-SseState 'tắt (chưa cấu hình server)'; return }
+    $err = ''
+    if ($auto -and -not $User) {
+        $sv = Get-SavedCred
+        if ($sv) {
+            $lr = Try-Login $loginUrl $sv[0] $sv[1]
+            if ($lr.Result -eq 'bad') { Remove-Cred; $err = 'Mật khẩu đã lưu không còn đúng, hãy nhập lại.' }
+            else {   # ok, hoặc server tạm không nối được: cứ chạy, luồng nền sẽ tự thử lại
+                $tok = $null; if ($lr.Result -eq 'ok') { $tok = $lr.Token }
+                Start-Sse $sv[0] $sv[1] $tok; return
+            }
+        }
+    }
+    $prefill = $User
+    for ($i = 1; $i -le $LoginTries; $i++) {
+        $cred = Show-Login $prefill $err
+        if (-not $cred) { $script:sse = New-SseState 'chưa đăng nhập -> chế độ mặc định'; return }
+        $prefill = $cred[0]
+        $lr = Try-Login $loginUrl $cred[0] $cred[1]
+        switch ($lr.Result) {
+            'ok'     { Save-Cred $cred[0] $cred[1]; Start-Sse $cred[0] $cred[1] $lr.Token; return }
+            'net'    { $script:sse = New-SseState 'không nối được server -> chế độ mặc định'; return }
+            'locked' { $err = 'Thử sai quá nhiều, đợi vài phút rồi thử lại.'; $i = $LoginTries }
+            default  { $err = "Sai tài khoản hoặc mật khẩu ($i/$LoginTries)" }
+        }
+    }
+    $script:sse = New-SseState 'đăng nhập không thành công -> chế độ mặc định'
+}
+
 $form.Add_FormClosing({ $sse.Stop = $true })
 
-# chuột phải: thoát
+# chuột phải: trạng thái / đăng nhập lại / đăng xuất / thoát
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $mi = $menu.Items.Add('Server: tắt'); $mi.Enabled = $false
-$menu.Add_Opening({ $mi.Text = 'Server: ' + $sse.Status })
+$menu.Add_Opening({ $mi.Text = 'Server: ' + $sse.Status; $miChat.Enabled = [bool]$script:sse.Token })
+$null = $menu.Items.Add('Đăng nhập lại...', $null, { Invoke-LoginFlow $false })   # chủ động đăng nhập lại: luôn hỏi (đổi tài khoản được)
+$null = $menu.Items.Add('Đăng xuất (chạy mặc định)', $null, {
+    $script:sse.Stop = $true; $script:cur = $null
+    $script:sse = New-SseState 'đã đăng xuất -> chế độ mặc định'
+    Remove-Cred   # đăng xuất = quên tài khoản đã nhớ
+})
+$miChat = $menu.Items.Add('Chat với admin...', $null, { Show-Chat })
 $null = $menu.Items.Add('Thoát', $null, { $form.Close() })
 $form.ContextMenuStrip = $menu
 
@@ -464,7 +740,10 @@ $timer.Interval = 100
 $script:n = 0
 $timer.Add_Tick({
     $script:n++
-    if ($script:n % 10 -eq 0) { $form.TopMost = $false; $form.TopMost = $true }
+    if ($script:n % 10 -eq 0) {
+        [HgWin]::KeepTop($form.Handle)
+        if ($script:chat -and $script:chat.Form.Visible) { [HgWin]::KeepTop($script:chat.Form.Handle) }   # hộp chat luôn nằm trên đồng hồ
+    }
     # tin mới từ server: tin mới nhất hiện ngay, thay tin đang hiện
     $m = $null
     while ($inbox.TryDequeue([ref]$m)) {
@@ -483,8 +762,11 @@ $timer.Add_Tick({
         $script:cur = @{ Text = $text; Face = $face; Until = $sw.Elapsed.TotalSeconds + $secs }
     }
     if ($script:cur -and $sw.Elapsed.TotalSeconds -ge $script:cur.Until) { $script:cur = $null }
+    if ($script:sse.Bad) { $script:sse.Bad = $false; Remove-Cred }   # server báo mật khẩu đã lưu không còn đúng -> quên đi
+    Update-Chat
     $form.Invalidate()
 })
+if ($NoLogin) { $sse = New-SseState 'chế độ mặc định (-NoLogin)' } else { Invoke-LoginFlow $true }
 $timer.Start()
 
 [System.Windows.Forms.Application]::Run($form)
