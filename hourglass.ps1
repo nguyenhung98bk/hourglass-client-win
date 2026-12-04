@@ -19,7 +19,7 @@ public static class HgWin {
 '@
 
 # Địa chỉ server (kết thúc bằng /events). Để trống '' = không dùng server, luôn chạy lời nhắn mặc định. Hoặc chạy với -Url
-$SseUrl = 'http://16.178.57.233:8787/events'
+$SseUrl = 'http://160.30.44.41:8787/events'
 $LoginTries = 3   # nhập sai mật khẩu tối đa 3 lần rồi chạy chế độ mặc định
 # Server nối được -> server tự gửi lời nhắn theo giờ; không nối được -> máy dùng lời nhắn mặc định bên dưới.
 # Đặt $false nếu muốn lời nhắn mặc định luôn chạy, kể cả khi server đang nối.
